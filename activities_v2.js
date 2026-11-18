@@ -4463,31 +4463,7 @@ function raceAudioBlobToBase64(audioBlob) {
 
 /** Race voice STT backend: "openai" (Whisper + digit prompt) or "ivrit". */
 var RACE_VOICE_TRANSCRIBE_METHOD = "ivrit";
-/** When true, auto-download the raw recording after each take (for STT model comparison). */
-var RACE_VOICE_DEBUG_DOWNLOAD_AUDIO = true;
 
-function downloadRaceVoiceDebugAudio(audioBlob) {
-    if (!audioBlob || !audioBlob.size) return null;
-    const mime = audioBlob.type || "audio/webm";
-    let ext = "webm";
-    if (mime.includes("mp4")) ext = "mp4";
-    else if (mime.includes("mpeg") || mime.includes("mp3")) ext = "mp3";
-    else if (mime.includes("ogg")) ext = "ogg";
-    else if (mime.includes("wav")) ext = "wav";
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const filename = `race-voice-debug-${stamp}.${ext}`;
-    const url = URL.createObjectURL(audioBlob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    a.rel = "noopener";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
-    console.log("race voice debug audio downloaded:", filename, "size=", audioBlob.size, "type=", mime);
-    return filename;
-}
 async function transcribeRaceAudio(audioBlob) {
     const method = RACE_VOICE_TRANSCRIBE_METHOD;
     const base64Audio = await raceAudioBlobToBase64(audioBlob);
@@ -4761,13 +4737,286 @@ function sprintsOrCrawls(activityName, activityNumber){
     let raceVoiceResolveBlob = null;
     let raceVoicePhase = "idle"; // idle | recording | processing
     let raceVoiceStartGeneration = 0;
+    let raceVoiceStartedAt = 0;
+    let raceRecTimer = null;
+    let raceUploadTimer = null;
+    let raceMeterCtx = null;
+    let raceMeterAnalyser = null;
+    let raceMeterData = null;
+    let raceLastVoiceAt = 0;
+    let raceRecRenderGen = 0;
+    let raceRecOpenUrl = null;
+    const raceRecKeys = new Set();
     const RACE_VOICE_MAX_MS = 120000;
+    const fmtRace = (sec) => {
+        sec = Math.max(0, Math.floor(sec || 0));
+        return Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0");
+    };
+    const raceRecKey = () => activityName + "|" + String(currentTeamNumber) + "|" + String(activityNumber);
+
+    gxSacksLiveCss();
+    const raceLive = document.createElement("div");
+    raceLive.className = "gx-sl";
+    raceLive.hidden = true;
+    raceLive.setAttribute("aria-live", "polite");
+    raceLive.innerHTML = '<div class="gx-sl__row"><span class="gx-sl__dot"></span><span class="gx-sl__time">0:00</span>' +
+        '<div class="gx-sl__meter" title="עוצמת המיקרופון"><div class="gx-sl__lvl"></div></div></div>' +
+        '<div class="gx-sl__row"><span class="gx-sl__state is-ok">מקליט</span></div>';
+    topButtonContainer.parentNode.insertBefore(raceLive, topButtonContainer.nextSibling);
+    const raceLiveTime = raceLive.querySelector(".gx-sl__time");
+    const raceLiveLevel = raceLive.querySelector(".gx-sl__lvl");
+    const raceLiveState = raceLive.querySelector(".gx-sl__state");
+    const raceRecs = document.createElement("div");
+    raceRecs.className = "gx-recs";
+    raceRecs.innerHTML = '<div class="gx-recs__title">הקלטות המקצה</div><div class="gx-recs__list"></div>';
+    const raceRecList = raceRecs.querySelector(".gx-recs__list");
+
+    function stopRaceMeter() {
+        if (raceMeterCtx) {
+            raceMeterCtx.close().catch(() => {});
+            raceMeterCtx = null;
+        }
+        raceMeterAnalyser = null;
+        raceMeterData = null;
+    }
+
+    function startRaceMeter(stream) {
+        stopRaceMeter();
+        try {
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            if (!Ctx) return;
+            raceMeterCtx = new Ctx();
+            const source = raceMeterCtx.createMediaStreamSource(stream);
+            raceMeterAnalyser = raceMeterCtx.createAnalyser();
+            raceMeterAnalyser.fftSize = 512;
+            source.connect(raceMeterAnalyser);
+            raceMeterData = new Uint8Array(raceMeterAnalyser.fftSize);
+        } catch (e) {
+            stopRaceMeter();
+        }
+    }
+
+    function raceMeterLevel() {
+        if (!raceMeterAnalyser || !raceMeterData) return 0;
+        raceMeterAnalyser.getByteTimeDomainData(raceMeterData);
+        let sum = 0;
+        for (let i = 0; i < raceMeterData.length; i++) {
+            const v = (raceMeterData[i] - 128) / 128;
+            sum += v * v;
+        }
+        return Math.sqrt(sum / raceMeterData.length);
+    }
+
+    function setRaceLive(mode) {
+        if (raceRecTimer) { clearInterval(raceRecTimer); raceRecTimer = null; }
+        if (mode === "idle") {
+            raceLive.hidden = true;
+            raceLive.classList.remove("is-rec");
+            stopRaceMeter();
+            return;
+        }
+        raceLive.hidden = false;
+        raceLive.classList.toggle("is-rec", mode === "recording");
+        if (mode === "processing") {
+            raceLiveState.textContent = "שומר את ההקלטה…";
+            raceLiveState.className = "gx-sl__state is-ok";
+            return;
+        }
+        raceLiveState.textContent = "מקליט";
+        raceLiveState.className = "gx-sl__state is-ok";
+        const tick = () => {
+            raceLiveTime.textContent = fmtRace((Date.now() - raceVoiceStartedAt) / 1000);
+            const level = raceMeterLevel();
+            raceLiveLevel.style.width = Math.min(100, Math.round(Math.sqrt(level) * 220)) + "%";
+            if (level > 0.02) raceLastVoiceAt = Date.now();
+            const quietFor = Date.now() - raceLastVoiceAt;
+            if (quietFor > 8000) {
+                raceLiveState.textContent = "מקליט, אבל לא נשמע קול";
+                raceLiveState.className = "gx-sl__state is-warn";
+            } else {
+                raceLiveState.textContent = "מקליט";
+                raceLiveState.className = "gx-sl__state is-ok";
+            }
+        };
+        tick();
+        raceRecTimer = setInterval(tick, 250);
+    }
+
+    function raceRecMeta(rec) {
+        const d = new Date(rec.startedAt || Date.now());
+        const hh = String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+        const where = rec.remote ? " · ☁ מהשרת" : rec.uploaded ? " · ☁ נשמר בשרת" : " · ממתין להעלאה";
+        return hh + " · " + fmtRace(rec.dur) + where;
+    }
+
+    function closeRacePlayer() {
+        if (raceRecOpenUrl) {
+            URL.revokeObjectURL(raceRecOpenUrl);
+            raceRecOpenUrl = null;
+        }
+    }
+
+    async function uploadRaceOne(rec) {
+        if (!rec || rec.uploaded || rec.remote || !rec.blob || !rec.rid) return;
+        try {
+            await gxRecServer.upload(rec);
+            rec.uploaded = true;
+            if (rec.id != null && String(rec.id).indexOf("r:") !== 0) await gxRecDb.put(rec);
+        } catch (e) {
+            console.warn("race recording upload failed", e);
+        }
+        const el = raceRecList.querySelector('.gx-rec[data-id="' + rec.id + '"] small');
+        if (el) el.textContent = raceRecMeta(rec);
+        else if (rec.uploaded) renderRaceRecs();
+    }
+
+    async function uploadRacePending() {
+        for (const key of raceRecKeys) {
+            let list = [];
+            try { list = await gxRecDb.list(key); } catch (e) { continue; }
+            for (const rec of list) {
+                if (!rec.uploaded && rec.blob) await uploadRaceOne(rec);
+            }
+        }
+    }
+
+    async function renderRaceRecs() {
+        const gen = ++raceRecRenderGen;
+        const key = raceRecKey();
+        raceRecKeys.add(key);
+        closeRacePlayer();
+        let list = [];
+        try { list = await gxRecDb.list(key); } catch (e) { list = []; }
+        let remote = null;
+        try { remote = await gxRecServer.list(key); } catch (e) { remote = null; }
+        if (gen !== raceRecRenderGen) return;
+        if (remote) {
+            const onServer = new Set(remote.map((s) => s.rid));
+            for (const rec of list.slice()) {
+                if (rec.uploaded && rec.rid && !onServer.has(rec.rid)) {
+                    try { await gxRecDb.del(rec.id); } catch (e) { /* ignore */ }
+                    list.splice(list.indexOf(rec), 1);
+                }
+            }
+            remote.forEach((s) => {
+                if (list.some((rec) => rec.rid === s.rid)) {
+                    const mine = list.find((rec) => rec.rid === s.rid);
+                    if (mine && !mine.uploaded) { mine.uploaded = true; gxRecDb.put(mine).catch(() => {}); }
+                    return;
+                }
+                list.push({
+                    id: "r:" + s.rid,
+                    rid: s.rid,
+                    key: key,
+                    startedAt: s.startedAt,
+                    dur: s.dur,
+                    mime: s.mime,
+                    remote: true,
+                    uploaded: true,
+                });
+            });
+            list.sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+        }
+        if (gen !== raceRecRenderGen) return;
+        raceRecList.innerHTML = "";
+        if (!list.length) {
+            raceRecList.innerHTML = '<span class="gx-recs__empty">אין עדיין הקלטות למקצה הזה</span>';
+            return;
+        }
+        list.forEach((rec, i) => {
+            const el = document.createElement("div");
+            el.className = "gx-rec";
+            el.dataset.id = String(rec.id);
+            el.innerHTML = '<div class="gx-rec__head"><button type="button" class="gx-rec__open"><span class="gx-rec__play">▶</span><span><b></b><br><small></small></span></button>' +
+                '<button type="button" class="gx-rec__del" title="מחיקת ההקלטה">🗑</button></div><div class="gx-rec__body" hidden></div>';
+            el.querySelector("b").textContent = "הקלטה " + (i + 1);
+            el.querySelector("small").textContent = raceRecMeta(rec);
+            const body = el.querySelector(".gx-rec__body");
+            el.querySelector(".gx-rec__open").addEventListener("click", async () => {
+                if (!body.hidden) {
+                    closeRacePlayer();
+                    body.hidden = true;
+                    body.innerHTML = "";
+                    return;
+                }
+                raceRecList.querySelectorAll(".gx-rec__body").forEach((node) => { node.hidden = true; node.innerHTML = ""; });
+                closeRacePlayer();
+                body.hidden = false;
+                body.innerHTML = '<span class="gx-recs__empty">טוען…</span>';
+                try {
+                    let blob = rec.blob;
+                    if (!blob && rec.remote) blob = await gxRecServer.audio(rec.key, rec.rid);
+                    if (!blob) throw new Error("no audio");
+                    raceRecOpenUrl = URL.createObjectURL(blob);
+                    const audio = document.createElement("audio");
+                    audio.controls = true;
+                    audio.style.width = "100%";
+                    audio.src = raceRecOpenUrl;
+                    body.innerHTML = "";
+                    body.appendChild(audio);
+                    audio.play().catch(() => {});
+                } catch (e) {
+                    body.innerHTML = '<span class="gx-recs__empty">לא הצלחתי לטעון את ההקלטה.</span>';
+                }
+            });
+            el.querySelector(".gx-rec__del").addEventListener("click", async () => {
+                if (!confirm("למחוק את הקלטה " + (i + 1) + "? היא תימחק מהטלפון ומהשרת.")) return;
+                if (rec.uploaded || rec.remote) {
+                    try { await gxRecServer.del(rec.key, rec.rid); } catch (e) {
+                        alert("לא הצלחתי למחוק מהשרת. ההקלטה נשארה.");
+                        return;
+                    }
+                }
+                if (!rec.remote && rec.id != null) {
+                    try { await gxRecDb.del(rec.id); } catch (e) { /* ignore */ }
+                }
+                renderRaceRecs();
+            });
+            raceRecList.appendChild(el);
+        });
+    }
+
+    async function saveRaceTake(audioBlob) {
+        if (!audioBlob || !audioBlob.size) return;
+        const key = raceRecKey();
+        raceRecKeys.add(key);
+        const rec = {
+            key: key,
+            rid: gxRid(),
+            startedAt: raceVoiceStartedAt || Date.now(),
+            dur: raceVoiceStartedAt ? (Date.now() - raceVoiceStartedAt) / 1000 : 0,
+            mime: audioBlob.type || "audio/webm",
+            blob: audioBlob,
+            events: [],
+            live: false,
+            uploaded: false,
+        };
+        try {
+            rec.id = await gxRecDb.put(rec);
+        } catch (e) {
+            console.error("race recording save failed", e);
+            return;
+        }
+        renderRaceRecs();
+        uploadRaceOne(rec);
+    }
+
+    function disposeRaceVoiceUi() {
+        setRaceLive("idle");
+        if (raceUploadTimer) { clearInterval(raceUploadTimer); raceUploadTimer = null; }
+        closeRacePlayer();
+        try { raceLive.remove(); } catch (e) { /* ignore */ }
+        try { raceRecs.remove(); } catch (e) { /* ignore */ }
+    }
+
+    raceUploadTimer = setInterval(() => { uploadRacePending(); }, 45000);
 
     function setRaceVoiceButtonIdle() {
         raceVoicePhase = "idle";
         voiceRecordButton.disabled = false;
         voiceRecordButton.classList.remove("recording", "processing");
         voiceRecordButton.innerHTML = '<i class="fas fa-microphone"></i> מצב הקלטה';
+        setRaceLive("idle");
     }
 
     function clearRaceBracketForReorder() {
@@ -4808,6 +5057,7 @@ function sprintsOrCrawls(activityName, activityNumber){
             clearTimeout(raceVoiceTimeoutId);
             raceVoiceTimeoutId = null;
         }
+        stopRaceMeter();
     }
 
     function finishRaceVoiceBlob(audioBlob) {
@@ -4874,6 +5124,10 @@ function sprintsOrCrawls(activityName, activityNumber){
         raceVoiceMediaRecorder = mediaRecorder;
         raceVoiceStream = stream;
         raceVoicePhase = "recording";
+        raceVoiceStartedAt = Date.now();
+        raceLastVoiceAt = raceVoiceStartedAt;
+        startRaceMeter(stream);
+        setRaceLive("recording");
         // Each take is a full heat order — clear any previous blocks before recording.
         clearRaceBracketForReorder();
         voiceRecordButton.classList.remove("processing");
@@ -4925,6 +5179,7 @@ function sprintsOrCrawls(activityName, activityNumber){
         voiceRecordButton.classList.remove("recording");
         voiceRecordButton.classList.add("processing");
         voiceRecordButton.innerHTML = '<i class="fas fa-spinner"></i> מעבד…';
+        setRaceLive("processing");
 
         try {
             if (!audioBlob || audioBlob.size === 0) {
@@ -4932,41 +5187,25 @@ function sprintsOrCrawls(activityName, activityNumber){
                 return;
             }
 
-            let debugAudioFilename = null;
-            if (RACE_VOICE_DEBUG_DOWNLOAD_AUDIO) {
-                try {
-                    debugAudioFilename = downloadRaceVoiceDebugAudio(audioBlob);
-                } catch (e) {
-                    console.error("race voice debug audio download failed:", e);
-                }
-            }
+            try { await saveRaceTake(audioBlob); } catch (e) { console.error(e); }
 
             let transcription;
-            let transcribeMethod = RACE_VOICE_TRANSCRIBE_METHOD;
             try {
                 const transcribed = await transcribeRaceAudio(audioBlob);
                 transcription = transcribed.transcription;
-                transcribeMethod = transcribed.method || transcribeMethod;
             } catch (e) {
                 console.error(e);
-                alert(
-                    "שגיאה בתמלול ההקלטה. נא לנסות שנית." +
-                        (debugAudioFilename ? `\nקובץ אודיו נשמר: ${debugAudioFilename}` : "")
-                );
+                alert("שגיאה בתמלול ההקלטה. נא לנסות שנית. ההקלטה נשמרה למטה.");
                 return;
             }
 
             const trimmed = (transcription || "").trim();
             if (!trimmed) {
-                alert(
-                    "לא זוהה טקסט בהקלטה.\nמודל: " +
-                        transcribeMethod +
-                        (debugAudioFilename ? `\nקובץ אודיו נשמר: ${debugAudioFilename}` : "")
-                );
+                alert("לא זוהה טקסט בהקלטה. ההקלטה נשמרה למטה.");
                 return;
             }
 
-            console.log("race voice transcription:", trimmed, "method:", transcribeMethod);
+            console.log("race voice transcription:", trimmed);
             const normalized = normalizeRaceTranscript(
                 trimmed,
                 currentTeamNumber,
@@ -4976,44 +5215,11 @@ function sprintsOrCrawls(activityName, activityNumber){
 
             const parsed = parseRaceOrder(normalized, assesseeNumbers);
             if (parsed.ordered.length === 0) {
-                alert(
-                    "לא זוהו מספרי מוערכים תקינים מההקלטה.\n" +
-                        `מודל: ${transcribeMethod}\n` +
-                        (debugAudioFilename ? `קובץ אודיו נשמר: ${debugAudioFilename}\n` : "") +
-                        `תמלול גולמי:\n${trimmed}\n` +
-                        `מספרים מנורמלים:\n${normalized || "(ריק)"}`
-                );
+                alert("לא זוהו מספרי מוערכים תקינים מההקלטה. ההקלטה נשמרה למטה.");
                 return;
             }
 
             applyRaceFinishOrder(parsed.ordered);
-
-            const mentioned = new Set(parsed.ordered);
-            const missing = assesseeNumbers.map(String).filter((n) => !mentioned.has(n));
-            const debugLines = [
-                `מודל: ${transcribeMethod}`,
-                `זוהו ${parsed.ordered.length} מוערכים: ${parsed.ordered.join(", ")}`,
-            ];
-            if (parsed.unknowns.length) {
-                debugLines.push(`לא זוהו בצוות: ${parsed.unknowns.join(", ")}`);
-            }
-            if (parsed.ambiguous.length) {
-                debugLines.push(`מספרים דו-משמעיים (דולגו): ${parsed.ambiguous.join(", ")}`);
-            }
-            if (parsed.duplicates.length) {
-                debugLines.push(`כפילויות (נשמרה הופעה ראשונה): ${parsed.duplicates.join(", ")}`);
-            }
-            // Always warn when not every active assessee was recognized (option A: still draw matches).
-            if (missing.length) {
-                debugLines.push(`חסרים מהצוות (לא זוהו): ${missing.join(", ")}`);
-            }
-            if (debugAudioFilename) {
-                debugLines.push(`קובץ אודיו נשמר: ${debugAudioFilename}`);
-            }
-            debugLines.push(`תמלול גולמי:\n${trimmed}`);
-            debugLines.push(`מספרים מנורמלים:\n${normalized}`);
-            // Temporary debug alert — always show raw + normalized for model comparison.
-            alert(debugLines.join("\n"));
         } finally {
             setRaceVoiceButtonIdle();
         }
@@ -5066,6 +5272,8 @@ function sprintsOrCrawls(activityName, activityNumber){
     const gameLayout = document.createElement("div");
     gameLayout.className = "game-layout";
     initialElement.appendChild(gameLayout);
+    initialElement.appendChild(raceRecs);
+    renderRaceRecs();
 
     bucketSection = document.createElement("div");
     bucketSection.className = "bucket-section";
@@ -5118,6 +5326,7 @@ function sprintsOrCrawls(activityName, activityNumber){
         raceVoiceMediaRecorder = null;
         raceVoiceResolveBlob = null;
         raceVoicePhase = "idle";
+        disposeRaceVoiceUi();
 
         // Remove all game content (button container and game layout)
         const buttonContainer = initialElement.querySelector('.top-button-container');
@@ -5234,6 +5443,7 @@ function sprintsOrCrawls(activityName, activityNumber){
             console.log ("in resetGame, displaying banner with activity number: ", activityNumber);
             setActivityTitleBannerContent(banner, activityLabel, activityNumber);
         }
+        renderRaceRecs();
     }
 }
 
